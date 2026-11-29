@@ -386,6 +386,33 @@ Seq 08 test, 58 scored scans × 15 arcs (`scripts/eval_corridor.py`):
 - **Corridor unchanged on map v5** (seq 08): verdict agreement 85.6 %, false clear 0.4 %, driven arc blocked 1.9 %, 3.69 / 4.55 ms.
 - **Seams flat:** 93.2–93.7 % at 10 m, 59.1–60.1 % at 25 m.
 
+### Corridor decision: foveated vs uniform (map v5, seq 08 test)
+
+`python -m scripts.eval_corridor`, 58 scored scans, model + evidence rule on both maps, same scans.
+
+| Agreement | Value |
+|---|---|
+| Straight verdict same | 87.9 % |
+| All arc verdicts same | 95.2 % |
+| Same arc picked | 74.1 % |
+| Picks within 1 arc | 91.4 % |
+
+| Map | Pick regret on reference, mean | Scans with regret > 0 |
+|---|---|---|
+| foveated | 0.66 m | 12.1 % |
+| uniform 20 cm | 0.71 m | 15.5 % |
+
+Regret = best reference clear length over reference-pickable arcs minus reference clear length of the live pick.
+Foveation barely changes the corridor decision on this slice. Small sample (58 scans).
+
+### Rejected trial: see-through ghost clearing (map v6 flag)
+
+- Range-image check: obstacle cell not hit this scan, beam through its top returns > 0.3 m farther = one miss;
+  cells hit this scan never touched. Branch `claude/see-through-v6-trial`, `benchmark --see-through`.
+- Same-day seq 08 A/B, foveated: ghost area 1137 → 1001 m² (−12 %), map ms 56.6 / 74.6 → 69.7 / 95.9 (med / p95);
+  ~+9 ms after a faster range image.
+- Keep rule (map p95 ≤ 65 ms same day) fails; flag-off run was already 74.6 ms p95 that day. Not adopted, map stays v5.
+
 ## 5. Measured trade-offs
 
 1. **Memory: foveation wins.** Half the rendered map (4.70 vs 9.47 MB) and 20 % less stored state, with
