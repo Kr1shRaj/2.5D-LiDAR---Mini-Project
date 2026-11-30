@@ -6,12 +6,14 @@ from src.planning.corridor import BLOCKED, CAUTION, CLEAR, CorridorResult
 from src.sim.world import ROAD_HALF_M, Box, World
 
 # SIMULATION DEMO (NON-BENCHMARK). closed loop for a virtual car in a synthetic scene.
-# split of roles, kept visible in the export:
-#   corridor check (real code, unchanged) = which arcs are clear / caution / blocked, from the map only
-#   route intent (sim only)               = where the road goes, from the synthetic centreline (map knows nothing of it)
-# the car drives the non-blocked arc nearest the route curvature. it never sees the world boxes directly.
+# the car steers on LiDAR only, kept visible in the export:
+#   corridor check (real code, unchanged) = which arcs are clear / caution / blocked, from map labels
+#   road perception (sim only, perceive.py) = drivable length per arc + kerb / wall clearance, from the fused map
+# it never reads world.route or world boxes to steer. route + boxes are used only for truth accounting
+# (contact, off-road, end of street).
 
-LANE_D_M = -1.75  # right-hand traffic: ego lane centre right of road centreline
+LANE_RIGHT_M = 1.75  # right-hand traffic: wanted clearance from car centre to right road edge (lane centre)
+ROAD_W_M = 7.0  # two lanes; used only when right edge unseen and left edge seen
 
 
 @dataclass(frozen=True)
@@ -22,10 +24,15 @@ class DriveParams:
     accel: float = 2.0  # m/s^2
     brake: float = 4.0  # m/s^2
     dk_max: float = 0.03  # curvature change per scan (1/m): steering rate limit
-    lookahead_min_m: float = 8.0
-    lookahead_s: float = 1.2  # lookahead = max(min, speed * this)
     w_caution: float = 0.3  # arc choice: penalty for caution arc, in units of full curvature span
-    w_short: float = 0.5  # ... and for clear length short of full arc
+    w_short: float = 0.5  # ... and for corridor clear length short of full arc
+    w_road: float = 1.5  # ... and for drivable road length short of need_m
+    need_m: float = 15.0  # road length that counts as enough: stopping room at cruise + margin
+    fan_tol_m: float = 1.0  # arcs within this of the longest drivable length form the open fan
+    lane_gain: float = 0.02  # curvature (1/m) per metre of lane offset from wanted right clearance
+    lane_k_max: float = 0.03  # cap on lane-keeping curvature
+    a_lat: float = 2.5  # m/s^2 lateral accel cap in bends
+    stop_buffer_m: float = 5.0  # stop this short of end of drivable road
 
 
 @dataclass
@@ -37,48 +44,64 @@ class CarState:
     k: float = 0.0  # current path curvature
 
 
-# pure-pursuit curvature toward ego-lane point lookahead metres down the route (velo frame: x fwd, y left)
-def route_curvature(world: World, car: CarState, p: DriveParams) -> float:
-    s = world.nearest_station(np.array([car.x, car.y]))
-    look = max(p.lookahead_min_m, car.v * p.lookahead_s)
-    c, h = world.at_station(s + look)
-    tx, ty = c + LANE_D_M * np.array([-np.sin(h), np.cos(h)])
-    dx, dy = tx - car.x, ty - car.y
-    lx = np.cos(car.yaw) * dx + np.sin(car.yaw) * dy
-    ly = -np.sin(car.yaw) * dx + np.cos(car.yaw) * dy
-    return float(2.0 * ly / max(lx * lx + ly * ly, 1e-6))
+# road-following target curvature from perception only: middle of open fan (arcs whose drivable length is
+# near the longest) + lane keeping toward wanted right-edge clearance. edges inf = unseen, no lane term.
+def road_target(curvatures: np.ndarray, lengths: np.ndarray, right_m: float, left_m: float, p: DriveParams) -> float:
+    fan = lengths >= lengths.max() - p.fan_tol_m
+    k_fan = float(np.mean(curvatures[fan]))
+    if np.isfinite(right_m):
+        err = right_m - LANE_RIGHT_M  # + = too far left of wanted lane
+    elif np.isfinite(left_m):
+        err = (ROAD_W_M - LANE_RIGHT_M) - left_m
+    else:
+        return k_fan
+    return k_fan - float(np.clip(p.lane_gain * err, -p.lane_k_max, p.lane_k_max))
 
 
 DRIVE, CREEP, STOP = "drive", "creep", "stop"
 
 
 # arc to drive + mode. DRIVE: among arcs the corridor check would let be picked (not blocked, mostly seen), the one
-# nearest route curvature, penalised for caution and short clear length. CREEP: none pickable, but some arcs are
-# rejected only for being unseen (not blocked): take nearest-route of those at creep speed, so the map fills
-# (unseen is still never called free). STOP: every arc blocked.
-def choose_arc(r: CorridorResult, k_route: float, length_m: float, p: DriveParams) -> tuple[int, str]:
+# nearest the perceived road target, penalised for caution, short corridor clear length and drivable road < need_m.
+# CREEP: none pickable, but some arcs are rejected only for being unseen (not blocked): take the longest-road one
+# at creep speed so the map fills (unseen is still never called free). STOP: every arc blocked.
+def choose_arc(r: CorridorResult, k_target: float, road_m: np.ndarray, length_m: float, p: DriveParams) -> tuple[int, str]:
     span = max(np.ptp(r.curvatures), 1e-9)
-    cost = (np.abs(r.curvatures - k_route) / span + p.w_caution * (r.verdict == CAUTION)
-            + p.w_short * (1.0 - r.block_m / length_m))
+    cost = (np.abs(r.curvatures - k_target) / span + p.w_caution * (r.verdict == CAUTION)
+            + p.w_short * (1.0 - r.block_m / length_m) + p.w_road * (1.0 - np.minimum(road_m, p.need_m) / p.need_m))
     ok = np.isfinite(r.score)
     if ok.any():
         return int(np.argmin(np.where(ok, cost, np.inf))), DRIVE
     unseen_only = r.verdict != BLOCKED
     if unseen_only.any():
-        return int(np.argmin(np.where(unseen_only, np.abs(r.curvatures - k_route), np.inf))), CREEP
+        return int(np.argmin(np.where(unseen_only, cost, np.inf))), CREEP
     return -1, STOP
 
 
-# speed target from chosen arc, mode + straight verdict; brake to stop when no arc
-def target_speed(r: CorridorResult, choice: int, mode: str, straight: int, p: DriveParams) -> float:
+# curvature to command: chosen arc, nudged toward road target but never more than half an arc gap off it
+def command_curvature(r: CorridorResult, choice: int, k_target: float, k_now: float) -> float:
+    if choice < 0:
+        return k_now
+    k = float(r.curvatures[choice])
+    half = 0.5 * float(np.min(np.diff(np.sort(r.curvatures)))) if len(r.curvatures) > 1 else 0.0
+    return float(np.clip(k_target, k - half, k + half))
+
+
+# speed target from chosen arc, mode + straight verdict; brake to stop when no arc. also capped by drivable road
+# ahead on the chosen arc (stop before its end) and by lateral accel in bends.
+def target_speed(r: CorridorResult, choice: int, mode: str, straight: int, road_m: float, k_cmd: float,
+                 p: DriveParams) -> float:
     if mode == STOP:
         return 0.0
     if mode == CREEP:
-        return p.creep_ms
-    if r.verdict[choice] == CLEAR and r.verdict[straight] == CLEAR:
-        return p.cruise_ms
-    # slow inside caution / when straight is not clear; clear length short -> slower still
-    return min(p.caution_ms, p.cruise_ms * float(r.block_m[choice]) / 20.0 + 1.0)
+        v = p.creep_ms
+    elif r.verdict[choice] == CLEAR and r.verdict[straight] == CLEAR:
+        v = p.cruise_ms
+    else:
+        # slow inside caution / when straight is not clear; clear length short -> slower still
+        v = min(p.caution_ms, p.cruise_ms * float(r.block_m[choice]) / 20.0 + 1.0)
+    v = min(v, np.sqrt(p.a_lat / max(abs(k_cmd), 1e-6)))
+    return float(min(v, np.sqrt(2.0 * p.brake * max(road_m - p.stop_buffer_m, 0.0))))
 
 
 # one scan of kinematic motion: speed toward target within accel / brake, curvature toward chosen within rate limit

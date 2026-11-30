@@ -61,7 +61,7 @@ function fillBadge() {
   $('simbanner').hidden = !sim;
   if (sim) {
     $('cor-note').textContent = 'Synthetic scene. Corridor check (real code) marks arcs; virtual car drives the non-blocked arc ' +
-      'nearest the route (yellow dashed, hidden when same as cyan pick). White boxes = sim truth. Not a result.';
+      'nearest the road it perceives in the LiDAR map (yellow dashed, hidden when same as cyan pick). White boxes = sim truth. Not a result.';
   }
 }
 
