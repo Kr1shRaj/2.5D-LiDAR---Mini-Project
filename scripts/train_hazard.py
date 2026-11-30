@@ -10,6 +10,7 @@ from src import config
 from src.io.kitti_loader import load_calib, load_poses, load_times
 from src.mapping.uniform_grid import GridLayers, build_uniform_grid, spec_from_bounds
 from src.models.features import FEATURES, cell_features, feature_matrix, grid_sampler
+from src.models.labeler import load_model, predict_classes
 from src.models.targets import CLASS_NAMES, OBSTACLE, TRAVERSABLE, UNKNOWN, Thresholds, geometric_classes
 from src.preprocess.transforms import velo_poses_from_cam_poses, velo_to_world
 from src.temporal.accumulate import accumulate_world_points
@@ -117,40 +118,23 @@ def build_rows(seq_dir: Path, rng: np.random.Generator, keep_last_map: bool = Fa
     return out
 
 
-# small random forest: 8 trees, depth 12, single thread. picked on seq 00 hold-out (time blocks):
-# F1 0.528 vs 0.532 for gradient boosted trees, but no thread wake-up cost per tree -> real-time labeler fits.
-# see outputs/phase5_model_speed.txt
-RF_PARAMS = {"n_estimators": 8, "max_depth": 12, "min_samples_leaf": 50, "n_jobs": 1}
+# 6 trees pay for 2 extra features inside 30 ms p95 budget; leaf 25 + manual weights tuned on seq 05
+RF_PARAMS = {"n_estimators": 6, "max_depth": 12, "min_samples_leaf": 25, "n_jobs": 1}
+CLASS_WEIGHT = {0: 1.0, 1: 3.2, 2: 0.85, 3: 0.8}
 
 
 # fit 4-class random forest on map-observed rows. NaN features handled natively.
 def fit_model(rows: dict) -> RandomForestClassifier:
     obs = rows["map_obs"]
-    model = RandomForestClassifier(**RF_PARAMS, class_weight="balanced_subsample", random_state=SEED)
+    model = RandomForestClassifier(**RF_PARAMS, class_weight=CLASS_WEIGHT, random_state=SEED)
     return model.fit(rows["X"][obs], rows["y"][obs])
 
 
-# obstacle probability threshold: below this, pick next-best class (tuned on seq 05)
-OBST_PROB_T = 0.55
-
-
-# model output: unknown where map saw nothing, classifier elsewhere with proba gate + evidence gate
+# model output: unknown where map saw nothing, shared predict_classes helper elsewhere
 def predict(model: RandomForestClassifier, X: np.ndarray, map_obs: np.ndarray) -> np.ndarray:
     out = np.full(len(X), UNKNOWN, dtype=np.int64)
     if map_obs.any():
-        proba = model.predict_proba(X[map_obs])
-        pred = np.argmax(proba, axis=1).astype(np.int64)
-        # proba gate: obstacle prob below threshold -> pick next-best class
-        weak_obst = (pred == OBSTACLE) & (proba[:, OBSTACLE] < OBST_PROB_T)
-        if weak_obst.any():
-            alt = proba[weak_obst].copy()
-            alt[:, OBSTACLE] = -1.0
-            pred[weak_obst] = np.argmax(alt, axis=1).astype(np.int64)
-        # evidence gate: obstacle without positive map evidence -> downgrade to hazardous
-        lo_idx = FEATURES.index("logodds")
-        lo = X[map_obs, lo_idx]
-        pred[(pred == OBSTACLE) & ((lo <= 0) | np.isnan(lo))] = 1
-        out[map_obs] = pred
+        out[map_obs] = predict_classes(model, X[map_obs])
     return out
 
 
@@ -181,8 +165,10 @@ def confusion(name: str, y: np.ndarray, p: np.ndarray) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", type=Path, default=Path("data/kitti/sequences/00"))
+    ap.add_argument("--val", type=Path, default=Path("data/kitti_long/sequences/05"))
     ap.add_argument("--test", type=Path, default=Path("data/kitti/sequences/08"))
     ap.add_argument("--out", type=Path, default=Path("outputs"))
+    ap.add_argument("--load", type=Path, default=None)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(SEED)
@@ -198,16 +184,23 @@ def main() -> None:
         print(f"  {name} truth mix: " + ", ".join(f"{c} {s:.1%}" for c, s in zip(CLASS_NAMES, share)))
     print()
 
-    model = fit_model(train)
-    joblib.dump({
-        "model": model,
-        "features": FEATURES,
-        "classes": CLASS_NAMES,
-        "version": 1,
-        "map_version": config.MAP_VERSION,
-        "train_slice": str(args.train),
-        "val_slice": "",
-    }, args.out / "hazard_rf.joblib")
+    if args.load is not None:
+        model = load_model(args.load)
+    else:
+        fitted = fit_model(train)
+        blob = {
+            "model": fitted,
+            "features": FEATURES,
+            "classes": CLASS_NAMES,
+            "version": 1,
+            "map_version": config.MAP_VERSION,
+            "train_slice": str(args.train),
+            "val_slice": str(args.val),
+        }
+        model_path = args.out / f"model_foveated_seq{args.train.name}_mapv{config.MAP_VERSION}.joblib"
+        joblib.dump(blob, model_path)
+        joblib.dump(blob, args.out / "hazard_rf.joblib")
+        model = load_model(model_path)
 
     p_train = predict(model, train["X"], train["map_obs"])
     print(f"TRAIN (seq {args.train.name}) model macro F1 {f1_score(train['y'], p_train, labels=LABELS, average='macro'):.3f}"

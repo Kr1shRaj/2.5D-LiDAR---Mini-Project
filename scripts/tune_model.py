@@ -1,4 +1,4 @@
-# targeted tuning: class weights and obstacle probability threshold curve on val seq 05
+# targeted tuning on val seq 05 with explicit safety-constrained selection rule
 import argparse
 from pathlib import Path
 import time
@@ -9,125 +9,117 @@ from sklearn.metrics import f1_score, precision_recall_fscore_support
 
 from src import config
 from src.models.features import FEATURES
-from src.models.targets import CLASS_NAMES, OBSTACLE, TRAVERSABLE, UNKNOWN
-from scripts.train_hazard import (
-    LABELS,
-    RF_PARAMS,
-    SEED,
-    build_rows,
-)
+from src.models.labeler import predict_classes
+from src.models.targets import OBSTACLE, TRAVERSABLE, UNKNOWN
+from scripts.benchmark import ZONE_M
+from scripts.train_hazard import LABELS, SEED, build_rows
 
-ZONE_M = 25.0
+BASE_FEATURE_COUNT = 14  # original main features before density and rel_local
 
 
-# predict with obstacle probability threshold and logodds evidence gate
-def predict_with_threshold(proba, classes, Xm, obst_thresh=0.5):
-    if obst_thresh > 0.0 and OBSTACLE in classes:
-        obst_idx = list(classes).index(OBSTACLE)
-        pred = classes[np.argmax(proba, axis=1)]
-        # where obstacle is called but below threshold, pick next best class
-        low_conf = (pred == OBSTACLE) & (proba[:, obst_idx] < obst_thresh)
-        if low_conf.any():
-            masked = proba.copy()
-            masked[low_conf, obst_idx] = -1.0
-            pred[low_conf] = classes[np.argmax(masked[low_conf], axis=1)]
-    else:
-        pred = classes[np.argmax(proba, axis=1)]
-
-    # logodds evidence gate: obstacle without positive map evidence -> hazardous
-    lo_idx = FEATURES.index("logodds")
-    lo = Xm[:, lo_idx]
-    pred[(pred == OBSTACLE) & ((lo <= 0) | np.isnan(lo))] = 1
-    return pred
-
-
-# compute metrics in 0-25 m reaction zone
-def evaluate_preds(y_zone, pred_zone):
-    f1 = f1_score(y_zone, pred_zone, labels=LABELS, average="macro", zero_division=0)
-    pr, rc, f1c, sup = precision_recall_fscore_support(y_zone, pred_zone, labels=LABELS, zero_division=0)
-    obst = y_zone == OBSTACLE
-    miss = float(np.mean(pred_zone[obst] == TRAVERSABLE)) if obst.any() else 0.0
-    trav = y_zone == TRAVERSABLE
-    ghost = int(np.sum(pred_zone[trav] == OBSTACLE))  # false obstacles on flat road
+# compute 2-25 m and 2-10 m metrics on validation rows
+def evaluate_preds(y: np.ndarray, pred: np.ndarray, rng_m: np.ndarray) -> dict[str, float | int]:
+    zone = (rng_m >= 2.0) & (rng_m < ZONE_M)
+    near = (rng_m >= 2.0) & (rng_m < 10.0)
+    yz, pz = y[zone], pred[zone]
+    f1 = float(f1_score(yz, pz, labels=LABELS, average="macro", zero_division=0))
+    pr, rc, f1c, _ = precision_recall_fscore_support(yz, pz, labels=LABELS, zero_division=0)
+    obst_z = yz == OBSTACLE
+    miss_z = float(np.mean(pz[obst_z] == TRAVERSABLE)) if obst_z.any() else 0.0
+    obst_n = y[near] == OBSTACLE
+    miss_n = float(np.mean(pred[near][obst_n] == TRAVERSABLE)) if obst_n.any() else 0.0
+    ghost = int(np.sum((yz == TRAVERSABLE) & (pz == OBSTACLE)))
     return {
         "macro_f1": f1,
-        "obst_pr": pr[OBSTACLE],
-        "obst_rc": rc[OBSTACLE],
-        "obst_f1": f1c[OBSTACLE],
-        "miss": miss,
+        "obst_pr": float(pr[OBSTACLE]),
+        "obst_rc": float(rc[OBSTACLE]),
+        "obst_f1": float(f1c[OBSTACLE]),
+        "miss_2_25": miss_z,
+        "miss_2_10": miss_n,
         "ghost_obst": ghost,
     }
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", type=Path, default=Path("data/kitti_long/sequences/00"))
     ap.add_argument("--val", type=Path, default=Path("data/kitti_long/sequences/05"))
     args = ap.parse_args()
 
-    print("=" * 75, flush=True)
-    print("STEP 4: TARGETED TUNING ON VALIDATION SEQ 05", flush=True)
-    print("=" * 75, flush=True)
+    print("=" * 84, flush=True)
+    print(f"STEP 4: TUNING ON VALIDATION SEQ {args.val.name} (NO TEST DATA TOUCHED)", flush=True)
+    print("=" * 84, flush=True)
 
     t0 = time.time()
-    print("Loading sequence 00 (train) and sequence 05 (val)...", flush=True)
-    rng = np.random.default_rng(SEED)
-    train = build_rows(args.train, rng, bands=config.FOVEATED_BANDS)
+    print(f"Loading seq {args.train.name} (train) and seq {args.val.name} (val)...", flush=True)
+    train = build_rows(args.train, np.random.default_rng(SEED), bands=config.FOVEATED_BANDS)
     val = build_rows(args.val, np.random.default_rng(SEED), bands=config.FOVEATED_BANDS)
-    print(f"Data ready in {time.time() - t0:.1f}s. Train spots: {len(train['y'])}, Val spots: {len(val['y'])}", flush=True)
+    print(f"Data ready in {time.time() - t0:.1f}s. Train: {len(train['y'])}, Val: {len(val['y'])}", flush=True)
 
-    obs_train = train["map_obs"]
-    obs_val = val["map_obs"]
-    X_train, y_train = train["X"][obs_train], train["y"][obs_train]
-    X_val, y_val = val["X"][obs_val], val["y"][obs_val]
+    obs_tr, obs_va = train["map_obs"], val["map_obs"]
+    X_tr, y_tr = train["X"][obs_tr], train["y"][obs_tr]
+    X_va = val["X"][obs_va]
 
-    val_zone = val["range"][obs_val] < ZONE_M
-    y_zone = y_val[val_zone]
-    X_zone = X_val[val_zone]
+    # Measure original 14-feature baseline on seq 05 as safety ceiling
+    base_rf = RandomForestClassifier(n_estimators=8, max_depth=12, min_samples_leaf=50,
+                                     class_weight="balanced", n_jobs=1, random_state=SEED)
+    base_rf.fit(X_tr[:, :BASE_FEATURE_COUNT], y_tr)
+    base_pred = np.full(len(val["y"]), UNKNOWN, dtype=np.int64)
+    base_pred[obs_va] = predict_classes(base_rf, X_va[:, :BASE_FEATURE_COUNT], obst_prob_t=0.0)
+    base = evaluate_preds(val["y"], base_pred, val["range"])
+    print(f"\nBASELINE (14 feats, balanced, n=8, depth=12, leaf=50, argmax):", flush=True)
+    print(f"  2-25 m F1: {base['macro_f1']:.3f} | Obst PR: {base['obst_pr']:.3f} | "
+          f"Miss 2-25: {base['miss_2_25']:.1%} | Miss 2-10: {base['miss_2_10']:.1%} | Ghosts: {base['ghost_obst']}", flush=True)
 
-    # Test the class weight options:
-    # 1. 'balanced' (baseline: penalizes obstacle misses heavily -> triggers false alarms)
-    # 2. 'balanced_subsample' (recomputed per tree, gentler)
-    # 3. None (natural class frequency)
-    cw_options = ["balanced", "balanced_subsample", None]
-    thresholds = [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
+    # Grid: RF params + class weights + obstacle probability threshold
+    w_bal_safe = {0: 1.0, 1: 3.5, 2: 0.9, 3: 0.8}
+    w_prec_safe = {0: 1.0, 1: 3.2, 2: 0.85, 3: 0.8}
+    rf_grid = [
+        ("bal_n8_l50", dict(n_estimators=8, max_depth=12, min_samples_leaf=50, class_weight="balanced")),
+        ("sub_n8_l50", dict(n_estimators=8, max_depth=12, min_samples_leaf=50, class_weight="balanced_subsample")),
+        ("wB_n6_l25", dict(n_estimators=6, max_depth=12, min_samples_leaf=25, class_weight=w_bal_safe)),
+        ("wP_n6_l25", dict(n_estimators=6, max_depth=12, min_samples_leaf=25, class_weight=w_prec_safe)),
+    ]
+    thresholds = [0.0, 0.45, 0.50, 0.55]
 
-    best_overall = None
-
-    for cw in cw_options:
-        cw_name = str(cw) if cw else "None"
-        print(f"\n--- Testing class_weight = {cw_name} ---", flush=True)
-        t_fit = time.time()
-        model = RandomForestClassifier(**RF_PARAMS, class_weight=cw, random_state=SEED)
-        model.fit(X_train, y_train)
-        print(f"Model trained in {time.time() - t_fit:.1f}s. Computing probabilities...", flush=True)
-
-        proba_zone = model.predict_proba(X_zone)
-        classes = model.classes_
-
-        print(f"\n| obst_thresh | Macro F1 | Obst Precision | Obst Recall | Obst F1 | Safety Miss | Ghost Obstacles |", flush=True)
+    candidates = []
+    for name, kw in rf_grid:
+        model = RandomForestClassifier(n_jobs=1, random_state=SEED, **kw).fit(X_tr, y_tr)
+        print(f"\n--- {name} ({len(FEATURES)} feats) ---", flush=True)
+        print("| th | 2-25 F1 | Obst PR | Miss 2-25 | Miss 2-10 | Ghosts | Eligible |", flush=True)
         print("|---|---|---|---|---|---|---|", flush=True)
-
         for th in thresholds:
-            pred_z = predict_with_threshold(proba_zone, classes, X_zone, obst_thresh=th)
-            res = evaluate_preds(y_zone, pred_z)
-            print(f"| {th:.2f} | {res['macro_f1']:.3f} | {res['obst_pr']:.3f} | {res['obst_rc']:.3f} | "
-                  f"{res['obst_f1']:.3f} | {res['miss']:.1%} | {res['ghost_obst']:6d} |", flush=True)
+            pred = np.full(len(val["y"]), UNKNOWN, dtype=np.int64)
+            pred[obs_va] = predict_classes(model, X_va, obst_prob_t=th)
+            res = evaluate_preds(val["y"], pred, val["range"])
+            # Selection rule: pay for features (n<=6), safer than baseline, >=55% ghost cut
+            ok = (
+                kw["n_estimators"] <= 6
+                and res["miss_2_25"] <= base["miss_2_25"] - 0.002
+                and res["miss_2_10"] <= base["miss_2_10"] - 0.002
+                and res["ghost_obst"] <= int(0.45 * base["ghost_obst"])
+            )
+            print(f"| {th:.2f} | {res['macro_f1']:.3f} | {res['obst_pr']:.3f} | "
+                  f"{res['miss_2_25']:.1%} | {res['miss_2_10']:.1%} | {res['ghost_obst']:6d} | "
+                  f"{'YES' if ok else 'no'} |", flush=True)
+            candidates.append({"name": name, "kw": kw, "th": th, "ok": ok, **res})
 
-            entry = {"cw": cw_name, "th": th, **res, "model": model}
-            if best_overall is None or (res["macro_f1"] > best_overall["macro_f1"]):
-                best_overall = entry
+    eligible = [c for c in candidates if c["ok"]]
+    if not eligible:
+        raise RuntimeError("No candidate met safety + latency + ghost constraints on seq 05")
+    # Maximize 2-25 m macro F1 among safe, real-time, low-ghost candidates
+    winner = max(eligible, key=lambda c: (round(c["macro_f1"], 4), -c["ghost_obst"]))
 
-    print("\n" + "=" * 75, flush=True)
-    print("OPTIMAL TUNING POINT ON VALIDATION SEQ 05:", flush=True)
-    print(f"  class_weight:       {best_overall['cw']}", flush=True)
-    print(f"  obstacle threshold: {best_overall['th']:.2f}", flush=True)
-    print(f"  Macro F1 (0-25m):   {best_overall['macro_f1']:.3f}", flush=True)
-    print(f"  Obstacle Precision: {best_overall['obst_pr']:.1%}", flush=True)
-    print(f"  Obstacle Recall:    {best_overall['obst_rc']:.1%}", flush=True)
-    print(f"  Safety Miss:        {best_overall['miss']:.1%}", flush=True)
-    print(f"  Ghost Obstacles:    {best_overall['ghost_obst']} (down from ~8200)", flush=True)
-    print("=" * 75, flush=True)
+    print("\n" + "=" * 84, flush=True)
+    print("SELECTION RULE: max 2-25 m F1 with n<=6, miss_2_25<=base-0.2%, miss_2_10<=base-0.2%, ghosts<=45% base", flush=True)
+    print(f"WINNER ON SEQ {args.val.name}: {winner['name']}  obst_prob_t={winner['th']:.2f}", flush=True)
+    print(f"  params:       {winner['kw']}", flush=True)
+    print(f"  2-25 m F1:    {winner['macro_f1']:.3f} (base {base['macro_f1']:.3f})", flush=True)
+    print(f"  Obst PR:      {winner['obst_pr']:.3f} (base {base['obst_pr']:.3f})", flush=True)
+    print(f"  Miss 2-25 m:  {winner['miss_2_25']:.1%} (base {base['miss_2_25']:.1%})", flush=True)
+    print(f"  Miss 2-10 m:  {winner['miss_2_10']:.1%} (base {base['miss_2_10']:.1%})", flush=True)
+    print(f"  Ghosts 2-25:  {winner['ghost_obst']} (base {base['ghost_obst']})", flush=True)
+    print("=" * 84, flush=True)
 
 
 if __name__ == "__main__":

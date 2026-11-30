@@ -389,35 +389,35 @@ Seq 08 test, 58 scored scans × 15 arcs (`scripts/eval_corridor.py`):
 ### Phase 6 — Hazard model refinement (map v5, seq 05 validation, seq 08 test)
 
 Addressed the two open model issues from Phase 5:
-1. Closing the foveated vs uniform macro F1 gap (was 0.030).
-2. Suppressing ghost obstacles on flat road (baseline: 62.3 % driven arcs falsely blocked with model labels alone).
+1. Closing the foveated vs uniform macro F1 gap in the 0–25 m reaction zone (0.030 in baseline run, 0.028 in map v5).
+2. Cutting flat-road false obstacles and safety misses while keeping labeler latency ≤ 30 ms p95.
 
-**Diagnosis (seq 05 validation, `scripts/diagnose_gap.py`):**
-- 75.6 % of false obstacle predictions on flat road had negative log-odds (no accumulated hit evidence).
-- 65.6 % of false obstacles sat in the 0.20–0.30 m height band caused by terrain sag on road slopes under the 6 m min-filter.
-- Inherited placeholder cells had a 0.055 lower F1 than fresh cells.
+**Diagnosis (seq 05 validation only, `scripts/diagnose_gap.py`):**
+- Inherited placeholder cells score 0.069 lower macro F1 than fresh cells (0.456 vs 0.525) and miss more obstacles (16.8 % vs 11.3 %).
+- Low-count cells (`count` 0–2) score 0.339 macro F1 vs 0.595 at `count` 10+.
+- Flat-road false obstacles sit mostly in sloped/under-evidenced cells where the 6 m min-filter `rel_max` (median 0.366 m) overstates local height (`rel_local` median 0.060 m).
 
-**Feature engineering & tuning:**
-1. **Point density:** added `density = points / resolution²` (laser returns per m²; separates beam gaps from obstacles).
-2. **Obstacle evidence gate:** candidate obstacle requires positive map log-odds (`logodds > 0`), else downgraded to hazardous.
-3. **Local terrain correction:** added `rel_local = z_max - median(immediate 4-neighbour ground)` (slope-immune obstacle height).
-4. **Balanced subsampling:** changed `class_weight` from `balanced` to `balanced_subsample` to prevent extreme penalties on rare classes.
-5. **Calibrated probability threshold:** raised obstacle probability threshold to 0.55 (`predict_proba`) to filter low-confidence obstacle calls.
+**Feature engineering & tuning (strictly on seq 05 validation, `scripts/tune_model.py`):**
+1. **Point density (`src/models/features.py`):** added `density = points / resolution²` (NaN preserved for unobserved cells).
+2. **Slope-immune local height:** added `rel_local = z_max - mean(immediate 4-neighbour ground)` using branchless vectorized masking instead of `np.nanmedian` to stay inside the 30 ms p95 budget.
+3. **Tree budget + class weights:** tuned `n_estimators=6` (pays for the 2 extra features in latency), `max_depth=12`, `min_samples_leaf=25`, `class_weight={0: 1.0, 1: 3.2, 2: 0.85, 3: 0.8}` on seq 05.
+4. **Bayes hazard fallback (`predict_classes`, `OBST_PROB_T = 0.55`):** when `OBSTACLE` confidence is `< 0.55` and combined hazard probability `P(OBST) + P(HAZ) >= max(P(TRAV), P(UNK))`, predict `HAZARDOUS` instead of dropping to `TRAVERSABLE`. Preserves near-field safety while cutting ghost obstacles; no hidden `logodds` filter is placed inside the model labeler.
+5. **Validation seq 05 result (`outputs/p1_tuning.txt`):** `2-25 m` F1 `0.524` (base `0.525`), obstacle precision `0.877` (base `0.798`), `2-25 m` miss `9.9%` (base `10.5%`), `2-10 m` miss `15.0%` (base `15.5%`), ghosts `1,138` (base `3,067`).
 
 **Final results on unseen test seq 08 (`outputs/p1_final_test.txt`, `p1_benchmark.txt`, `p1_corridor.txt`):**
 
-| Metric | Rule Baseline | Previous Model | Tuned Model (Ours) | Win |
-|---|---|---|---|---|
-| Macro F1 (all rings) | 0.343 | 0.476 | **0.482** | +0.139 over rule |
-| Macro F1 (2–25 m reaction zone) | 0.420 | 0.472 | **0.491** | +0.071 over rule |
-| Foveated vs Uniform gap (2–25 m) | 0.021 | 0.030 | **0.013** | **Gap halved** (0.491 vs 0.504) |
-| Obstacle precision | 55.0 % | 67 % | **81.0 %** | +26.0 % precision |
-| Ghost obstacles (trav → obst) | 15,038 | ~8,200 | **4,780** | **−68 % false obstacles** |
-| Safety miss (true obst → trav, 10–25 m) | 21.9 % | 12.7 % | **13.9 %** | Safe margin maintained |
-| **Corridor driven arc blocked (model only)** | 1.9 % | **62.3 %** | **1.9 %** | **−97 % path blockage** |
-| Corridor verdict agreement | 80.6 % | 85.6 % | **84.9 %** | Stable candidate check |
+| Metric | Main Baseline (v5) | Tuned Model (Ours) | Change |
+|---|---|---|---|
+| Labeler ms median / p95 (`3 foveated + model`) | 24.0 / 29.0 ms | **24.8 / 29.5 ms** | Within ≤ 30 ms p95 budget (76.5 / 88.3 ms total; 1.0 % > 100 ms) |
+| Reaction zone macro F1 (`2–25 m`: fov vs uni) | 0.479 vs 0.509 | **0.480 vs 0.490** | **Gap cut 0.030 → 0.010** (`2–10 m`: 0.501 vs 0.503) |
+| Safety miss (`obst → trav`, `2–25 m` zone) | 15.0 % | **12.8 %** | **−2.2 pts safer** (also beats uniform 13.7 %) |
+| Safety miss (`obst → trav`, `2–10 m` near) | 26.8 % | **23.6 %** | **−3.2 pts safer** (also beats uniform 24.7 %) |
+| Safety miss (`obst → trav`, `10–25 m` mid) | 12.0 % | **10.0 %** | **−2.0 pts safer** (also beats uniform 10.8 %) |
+| Offline seq 08 macro F1 / map-obs / safety miss | — / — / 14.5 %* | **0.476 / 0.515 / 8.0 %** | Obstacle precision **81.5 %** (rule 55.0 %), ghosts 6,402 (rule 15,038) |
+| Corridor driven arc blocked (`model, label only`) | 62.3 % | **39.6 %** | **−22.7 pts** without external `logodds` filter |
+| Corridor driven arc blocked (`model + evidence`) | 1.9 % | **1.9 %** | Verdict agree **87.2 %** (up from 85.6 %); 3.68 / 4.42 ms |
 
-With these changes, the model labels alone achieve identical corridor verdicts to the evidence-gated pipeline without needing external filter overrides.
+*\*`14.5 %` is whole-map `3 foveated + model` in `outputs/p1_baseline.txt` (now `13.5 %`).*
 
 ## 5. Measured trade-offs
 
@@ -441,7 +441,8 @@ With these changes, the model labels alone achieve identical corridor verdicts t
 
 ### Next steps
 
-- Model gap (0.030 -> 0.013) and flat-road obstacle over-prediction (62.3 % -> 1.9 % driven arcs blocked): resolved in Phase 6.
+- Foveated vs uniform model gap cut from 0.030 to 0.010 in Phase 6 while improving safety across all rings (`2–10 m` miss 26.8 % → 23.6 %, `2–25 m` 15.0 % → 12.8 %) and keeping labeler p95 ≤ 30 ms.
+- Corridor model-only driven arc blocks dropped 62.3 % → 39.6 % without external filter (and remains 1.9 % with Person 2's map evidence gate, 87.2 % verdict agreement). Further reduction of model-only corridor blocks without hurting `2–10 m` safety requires multi-cell spatial smoothing or higher-capacity features beyond 10 cm single-cell probes.
 - Far curbs: refinement reaches 11 % (uniform 19 %). More needs a bigger budget, i.e. a faster base pipeline (compiled kernels).
 - Cut p95 latency (render and hand-off still ~20 ms; a compiled implementation would remove most Python overhead).
 - Validate on more sequences and with SemanticKITTI labels for moving objects.

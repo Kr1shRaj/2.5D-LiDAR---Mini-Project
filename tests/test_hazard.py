@@ -120,36 +120,78 @@ def test_labeler_relabels_only_touched_cells_in_zone() -> None:
 
 def test_loader_refuses_mismatched_features(tmp_path) -> None:
     import joblib
-    from src.models.labeler import load_model
-
-    # good file: matches current FEATURES and MAP_VERSION
     from src import config
-    good = {"model": "dummy", "features": list(FEATURES), "map_version": config.MAP_VERSION}
+    from src.models.labeler import load_model
+    from src.models.targets import CLASS_NAMES
+
+    # good file: has all required interface keys and matches current FEATURES and MAP_VERSION
+    good = {
+        "model": "dummy",
+        "features": list(FEATURES),
+        "classes": list(CLASS_NAMES),
+        "version": 1,
+        "map_version": config.MAP_VERSION,
+        "train_slice": "data/kitti_long/sequences/00",
+        "val_slice": "data/kitti_long/sequences/05",
+    }
     p = tmp_path / "good.joblib"
     joblib.dump(good, p)
     assert load_model(str(p)) == "dummy"
 
+    # missing required keys
+    for missing_key in ("features", "map_version", "classes"):
+        incomplete = {k: v for k, v in good.items() if k != missing_key}
+        pm = tmp_path / f"missing_{missing_key}.joblib"
+        joblib.dump(incomplete, pm)
+        with pytest.raises(ValueError, match="missing keys"):
+            load_model(str(pm))
+
     # bad features
-    bad_feat = {"model": "dummy", "features": ["wrong_feat"]}
+    bad_feat = {**good, "features": ["wrong_feat"]}
     p2 = tmp_path / "bad_feat.joblib"
     joblib.dump(bad_feat, p2)
     with pytest.raises(ValueError, match="feature mismatch"):
         load_model(str(p2))
 
     # bad map version
-    bad_mv = {"model": "dummy", "features": list(FEATURES), "map_version": -999}
+    bad_mv = {**good, "map_version": -999}
     p3 = tmp_path / "bad_mv.joblib"
     joblib.dump(bad_mv, p3)
     with pytest.raises(ValueError, match="map version mismatch"):
         load_model(str(p3))
+
+    # bad classes
+    bad_cls = {**good, "classes": ["wrong"]}
+    p4 = tmp_path / "bad_cls.joblib"
+    joblib.dump(bad_cls, p4)
+    with pytest.raises(ValueError, match="class mismatch"):
+        load_model(str(p4))
 
 
 # unobserved cells must return nan, never silent 0.0
 def test_unobserved_cell_nan_never_zero(yard) -> None:
     empty_xy = np.array([[-4.95, -4.95]])  # empty patch in fixture
     f = cell_features(grid_sampler(yard), empty_xy, np.array([GROUND_Z]), np.zeros(2), 0.0)
-    for k in ("rel_max", "rel_mean", "roughness", "relief", "rel_local"):
+    for k in ("rel_max", "rel_mean", "roughness", "relief", "density", "rel_local"):
         assert np.isnan(f[k][0]), f"feature {k} was not NaN for unobserved cell"
+
+
+# predict_classes reads model.classes_ order and applies Bayes hazard fallback
+def test_predict_classes_respects_model_classes_order() -> None:
+    from src.models.labeler import predict_classes
+
+    class ReorderedModel:
+        classes_ = np.array([OBSTACLE, TRAVERSABLE, HAZARDOUS])  # non-standard order
+
+        def predict_proba(self, X: np.ndarray) -> np.ndarray:
+            return np.array([
+                [0.40, 0.55, 0.05],  # trav dominates (0.55 > 0.45) -> TRAVERSABLE
+                [0.44, 0.36, 0.20],  # weak obst, but obst+haz (0.64) >= trav (0.36) -> HAZARDOUS
+                [0.80, 0.15, 0.05],  # strong obst -> OBSTACLE
+            ])
+
+    got = predict_classes(ReorderedModel(), np.zeros((3, len(FEATURES))), obst_prob_t=0.55)
+    assert got.tolist() == [TRAVERSABLE, HAZARDOUS, OBSTACLE]
 
 
 # seeded training produces identical trees and predictions
