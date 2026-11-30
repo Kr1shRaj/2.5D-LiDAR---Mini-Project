@@ -27,7 +27,7 @@ A LiDAR on a car's roof gives ~120,000 3D points per scan, 10 scans per second (
 
 ## 3. Ownership
 
-| You own | You read only (ask Person 2 for changes) |
+| You own | You read only (map: ask Person 2; corridor / viewer: ask Person 3) |
 |---|---|
 | `src/models/` (`features.py`, `targets.py`, `labeler.py`) | `src/mapping/`, `src/temporal/` (map, layers, fusion, snapshots) |
 | `scripts/train_hazard.py` | `src/planning/` (corridor), `viewer/`, `scripts/export_replay.py` |
@@ -128,7 +128,7 @@ Add to `FEATURES` in `src/models/features.py` one at a time. Record validation (
 
 ### Step 6 — hand-off
 
-- New model file path to Person 2. The replay export picks it up with `--model <path>`.
+- New model file path to Person 3. The replay export picks it up with `--model <path>`.
 - Tests:
   - feature shapes
   - NaN never turned into 0

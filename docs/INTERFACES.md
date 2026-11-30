@@ -1,16 +1,20 @@
 # Team interfaces
 
-Two roles, one boundary. Each side may change its own internals freely as long as these contracts hold.
+Three roles, two boundaries. Each side may change its own internals freely as long as these contracts hold.
+
+- Person 1: model. Person 2: map core. Person 3: corridor, replay viewer, simulation demo.
 
 | Area | Owner | Other side |
 |---|---|---|
-| Fused map, layer names, `render()` output, hand-off (`src/mapping/`, `src/temporal/`) | Person 2 (systems) | read only, request new layers |
+| Fused map, layer names, `render()` output, hand-off (`src/mapping/`, `src/temporal/`, `src/preprocess/`) | Person 2 (map core) | read only, request new layers |
 | Snapshots (`src/temporal/snapshot.py`, `scripts/export_snapshots.py`) | Person 2 | read only |
-| Corridor check (`src/planning/`), replay export, `viewer/` | Person 2 | read only |
+| Timing benchmark, seams, temporal eval (`scripts/benchmark.py` timing, `eval_seams.py`, `eval_temporal.py`) | Person 2 | read only |
+| Corridor check (`src/planning/`, `eval_corridor.py`), replay export (`export_replay.py`, `src/viz/replay.py`), `viewer/` | Person 3 (corridor + viewer) | read only |
+| Simulation demo (`src/sim/`, `scripts/run_sim.py`) | Person 3 | read only; never feeds numbers |
 | Features, targets, model, `HazardLabeler` internals (`src/models/`, `scripts/train_hazard.py`) | Person 1 (model) | read only |
-| `src/config.py` thresholds and bands | joint: change only with both agreeing | |
+| `src/config.py` thresholds and bands | joint: change only with all three agreeing | |
 
-## 1. Map → model
+## 1. Map → model and corridor (Person 2 → Persons 1, 3)
 
 - `FoveatedLayers.sample_many(xy, names)`: world-frame xy (metres, KITTI velodyne frame at sequence scan 0).
   - Returns one float array per name.
@@ -54,7 +58,7 @@ Two roles, one boundary. Each side may change its own internals freely as long a
 - Model file (joblib dict) keys: `model`, `features`, `classes`, `version`, `map_version`, `train_slice`, `val_slice`.
   The loader must refuse a file whose `features` or `map_version` differ from the code.
 
-## 4. Corridor input
+## 4. Corridor input (Person 3)
 
 - The corridor check takes:
   - `label_at(xy) -> class id` (−1 = unobserved)
@@ -71,7 +75,7 @@ Two roles, one boundary. Each side may change its own internals freely as long a
 |---|---|---|
 | map integrate + render | Person 2 | 65 ms |
 | hazard labeler update | Person 1 | 30 ms |
-| corridor check | Person 2 | 5 ms |
+| corridor check | Person 3 | 5 ms |
 
 - Measure with `scripts/benchmark.py` on test seq 08 1500–1799.
 - Timing varies run to run on the same machine. Compare against a same-day baseline run before claiming a change.

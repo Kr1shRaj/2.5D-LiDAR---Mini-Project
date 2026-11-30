@@ -13,7 +13,7 @@ pytest
 
 Full project report with all five phases, architecture and benchmark tables: [`docs/REPORT.md`](docs/REPORT.md).
 Team contracts (map ↔ model ↔ corridor, latency budget, data split): [`docs/INTERFACES.md`](docs/INTERFACES.md).
-Team guides: [`docs/PERSON_1_GUIDE.md`](docs/PERSON_1_GUIDE.md) (model), [`docs/PERSON_2_GUIDE.md`](docs/PERSON_2_GUIDE.md) (systems / viewer).
+Team guides: [`docs/PERSON_1_GUIDE.md`](docs/PERSON_1_GUIDE.md) (model), [`docs/PERSON_2_GUIDE.md`](docs/PERSON_2_GUIDE.md) (map core), [`docs/PERSON_3_GUIDE.md`](docs/PERSON_3_GUIDE.md) (corridor, viewer, sim demo).
 
 ## Layout
 
